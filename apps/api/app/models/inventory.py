@@ -11,7 +11,7 @@ class Inventory(Base):
 
     id:Mapped[int]=mapped_column(primary_key=True)
 
-    event_id:Mapped[int]=mapped_column(ForeignKey("events.id"),nullable=False)
+    event_id:Mapped[int]=mapped_column(ForeignKey("events.id"),nullable=False,unique=True)
 
     total_capacity:Mapped[int] =mapped_column(nullable=False)
 

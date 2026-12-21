@@ -1,34 +1,28 @@
-from sqlalchemy import ForeignKey, String, Index, func
+from sqlalchemy import ForeignKey, Index, String, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from database import Base
 
 
 class Venue(Base):
-
     __tablename__ = "venues"
 
     id: Mapped[int] = mapped_column(primary_key=True)
 
     name: Mapped[str] = mapped_column(
         String(200),
-        nullable=False
+        nullable=False,
     )
 
-    location: Mapped[str] = mapped_column(
-        String(200),
-        nullable=False
-    )
-
-    city_id: Mapped[int | None] = mapped_column(
+    city_id: Mapped[int] = mapped_column(
         ForeignKey("cities.id"),
-        nullable=True
+        nullable=False,
     )
 
 
 Index(
-    "uq_venue_name_location",
+    "uq_venue_name_city",
     func.lower(Venue.name),
-    func.lower(Venue.location),
-    unique=True
+    Venue.city_id,
+    unique=True,
 )

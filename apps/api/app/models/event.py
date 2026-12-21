@@ -5,6 +5,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from database import Base
 from app.models.event_type import EventType
+from sqlalchemy import DateTime, ForeignKey, String, Text, func
 
 
 
@@ -42,12 +43,12 @@ class Event(Base):
     )
 
     starts_at: Mapped[datetime] = mapped_column(
-        DateTime,
+        DateTime(timezone=True),
         nullable=False,
     )
 
     created_at: Mapped[datetime] = mapped_column(
-        DateTime,
-        default=datetime.utcnow,
+        DateTime(timezone=True),
+        server_default=func.now(),
         nullable=False,
     )

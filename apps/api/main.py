@@ -9,7 +9,33 @@ from app.models.event_type import EventType
 from fastapi import FastAPI, HTTPException
 from sqlalchemy.exc import IntegrityError
 
+import asyncio
+
 app = FastAPI(title="ElectriSeati API")
+
+
+expiration_task = None
+
+
+@app.on_event("startup")
+async def start_expiration_worker():
+
+    global expiration_task
+
+    expiration_task = asyncio.create_task(
+        expiration_worker_loop()
+    )
+
+    print("Expiration background worker started")
+
+
+@app.on_event("shutdown")
+async def stop_expiration_worker():
+
+    expiration_task.cancel()
+
+    print("Expiration background worker stopped")
+
 
 
 class CreateEvent(BaseModel):
@@ -38,6 +64,11 @@ class CreateInventory(BaseModel):
 class UpdateInventory(BaseModel):
 
          total_capacity:int
+
+
+class CreateBooking(BaseModel):
+
+    quantity:int
 
 
 @app.get("/health")
@@ -185,7 +216,7 @@ async def Create_Events(event:CreateEvent):
             INSERT INTO events (title,description,event_type,category_id,venue_id,starts_at,created_at)
             
             VALUES
-             (:title, :description ,:event_type, :category_id, :venue_id, :starts_at,NOW())
+             (:title, :description ,:event_type, :category_id, :venue_id, :starts_at,CURRENT_TIMESTAMP)
              RETURNING id, title, description, event_type, category_id , venue_id,starts_at,created_at
             
             
@@ -198,6 +229,7 @@ async def Create_Events(event:CreateEvent):
                "category_id":event.category_id,
                "venue_id":event.venue_id,
                "starts_at":event.starts_at,
+               
                
 
 
@@ -918,7 +950,7 @@ async def delete_venue(venue_id:int):
 @app.post("/events/{event_id}/inventory")
 async def add_inventory(
     event_id: int,
-    inventory: CreateInventory
+    Inventory: CreateInventory
 ):
 
     async with engine.begin() as connection:
@@ -983,9 +1015,9 @@ async def add_inventory(
 
         
         # Validate total_capacity
+        
 
-
-        if inventory.total_capacity <=0:
+        if Inventory.total_capacity <=0:
 
              
              raise HTTPException(
@@ -999,7 +1031,7 @@ async def add_inventory(
         # INSERT inventory
 
 
-        result = await connectio.execute(
+        result = await connection.execute(
          text("""
          
                 INSERT INTO inventories(event_id, total_capacity, sold_quantity, locked_quantity)
@@ -1007,7 +1039,7 @@ async def add_inventory(
 
                  RETURNING id,total_capacity
          
-         """),{"event_id":event_id,"total_capacity":inventory.total_capacity} 
+         """),{"event_id":event_id,"total_capacity":Inventory.total_capacity} 
 
         )
 
@@ -1064,7 +1096,7 @@ async def get_inventory(event_id: int):
         }
 
 
-@app.put("/events/{event_id}/inventories")
+@app.put("/events/{event_id}/bookings")
 
 async def update_inventory(event_id:int ,inventory:UpdateInventory):
 
@@ -1174,6 +1206,744 @@ async def update_inventory(event_id:int ,inventory:UpdateInventory):
                  "sold_quantity": inventory_data.sold_quantity,
                  "locked_quantity": inventory_data.locked_quantity,
         }
+
+
+
+
+@app.post("/events/{event_id}/bookings")
+
+async def create_booking(event_id:int,quantity:int):
+
+
+    async with engine.begin() as connection:
+
+
+        result = await connection.execute(
+       
+         text("""
+         
+           SELECT id ,event_type FROM events WHERE id=:event_id
+         
+         """),{"event_id":event_id}
+
+
+
+        )
+
+        event= result.fetchone()
+
+        if event is None:
+           raise HTTPException(
+        status_code=404,
+        detail="Event does not exsist"
+    )
+
+
+
+        if event.event_type != "CAPACITY":
+                 raise HTTPException(
+        status_code=400,
+        detail="This endpoint only supports capacity-based events"
+    )
+
+        result =  await connection.execute(
+
+             text("""
+             
+             SELECT id ,total_capacity,sold_quantity,locked_quantity FROM inventories
+              WHERE event_id =:event_id 
+
+             
+             
+             """),{"event_id":event_id}
+    )
+
+
+        inventory= result.fetchone()
+
+
+        if inventory is None:
+
+               raise HTTPException(
+        status_code=404,
+        detail="Inventory does not exsist"
+    )
+
+        if quantity <= 0 :
+        
+               raise HTTPException(
+        status_code=400,
+        detail="quantity should not be less than 1 "
+    )
+
+
+        if quantity > inventory.total_capacity :
+                  raise HTTPException(
+        status_code=400,
+        detail="quantity should not be more  than Maximum Capacity  "
+    )
+
+             
+
+        available = inventory.total_capacity - inventory.sold_quantity - inventory.locked_quantity
+
+        if quantity > available :
+
+
+                   raise HTTPException(
+        status_code=409,
+        detail="quantity excides available ticket limit"
+    )
+
+
+    
+
+
+        result = await connection.execute(
+    
+                text("""
+                
+                  INSERT INTO bookings(quantity,event_id ,status,created_at)
+
+                  VALUES (:quantity,:event_id,:status,CURRENT_TIMESTAMP)
+
+                  RETURNING id,event_id,quantity,status,created_at
+                
+                """),{"quantity":quantity,
+                "event_id":event_id,
+                "status":"PENDING",
+                
+            }
+        
+        
+)
+
+
+        booking = result.fetchone()
+
+        result =  await connection.execute(
+
+             text("""
+             
+             
+             UPDATE inventories 
+
+             SET locked_quantity = locked_quantity + :quantity 
+
+             WHERE event_id = :event_id 
+
+
+             
+             """),{"event_id":event_id,"quantity":quantity}
+    )
+      
+
+    
+        result = await connection.execute(
+    text("""
+        SELECT
+            event_id,
+            total_capacity,
+            sold_quantity,
+            locked_quantity,
+            total_capacity - sold_quantity - locked_quantity
+                AS available_quantity
+        FROM inventories
+        WHERE event_id = :event_id
+    """),
+    {"event_id": event_id}
+)
+
+        inventory = result.fetchone()
+
+
+        return {
+    "booking": {
+        "id": booking.id,
+        "event_id": booking.event_id,
+        "quantity": booking.quantity,
+        "status": booking.status,
+        "created_at": booking.created_at
+    },
+    "inventory": {
+        "total_capacity": inventory.total_capacity,
+        "sold_quantity": inventory.sold_quantity,
+        "locked_quantity": inventory.locked_quantity,
+        "available_quantity": inventory.available_quantity
+    }
+}
+
+
+@app.post("/bookings/{booking_id}/confirm")
+async def confirm_booking(booking_id: int):
+
+    booking_expired = False
+
+    async with engine.begin() as connection:
+
+        result = await connection.execute(
+            text("""
+                SELECT
+                    id,
+                    event_id,
+                    quantity,
+                    status,
+                    created_at,
+                    CURRENT_TIMESTAMP >= created_at + INTERVAL '7 minutes'
+                        AS is_expired
+                FROM bookings
+                WHERE id = :booking_id
+                FOR UPDATE
+            """),
+            {"booking_id": booking_id}
+        )
+
+        booking = result.fetchone()
+
+        if booking is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Booking does not exist"
+            )
+
+        if booking.status == "CONFIRMED":
+            raise HTTPException(
+                status_code=409,
+                detail="The booking is already confirmed"
+            )
+
+        if booking.status != "PENDING":
+            raise HTTPException(
+                status_code=409,
+                detail="Only pending bookings can be confirmed"
+            )
+
+        # Expiration branch
+        if booking.is_expired:
+
+            # Get inventory and lock its row
+            result = await connection.execute(
+                text("""
+                    SELECT
+                        event_id,
+                        total_capacity,
+                        sold_quantity,
+                        locked_quantity
+                    FROM inventories
+                    WHERE event_id = :event_id
+                    FOR UPDATE
+                """),
+                {"event_id": booking.event_id}
+            )
+
+            expired_inventory = result.fetchone()
+
+            if expired_inventory is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Inventory does not exist"
+                )
+
+            if expired_inventory.locked_quantity < booking.quantity:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Insufficient locked quantity to expire booking"
+                )
+
+            # Release locked inventory
+            result = await connection.execute(
+                text("""
+                    UPDATE inventories
+                    SET locked_quantity = locked_quantity - :quantity
+                    WHERE event_id = :event_id
+                      AND locked_quantity >= :quantity
+                    RETURNING
+                        event_id,
+                        total_capacity,
+                        sold_quantity,
+                        locked_quantity
+                """),
+                {
+                    "quantity": booking.quantity,
+                    "event_id": booking.event_id
+                }
+            )
+
+            expired_inventory = result.fetchone()
+
+            if expired_inventory is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Unable to release locked inventory"
+                )
+
+            # Mark booking as EXPIRED
+            result = await connection.execute(
+                text("""
+                    UPDATE bookings
+                    SET status = :status
+                    WHERE id = :booking_id
+                      AND status = 'PENDING'
+                    RETURNING id, event_id, quantity, status, created_at
+                """),
+                {
+                    "status": "EXPIRED",
+                    "booking_id": booking_id
+                }
+            )
+
+            expired_booking = result.fetchone()
+
+            if expired_booking is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Unable to expire booking"
+                )
+
+            booking_expired = True
+
+        # Normal confirmation branch
+        else:
+
+            # Check whether inventory exists and lock its row
+            result = await connection.execute(
+                text("""
+                    SELECT
+                        event_id,
+                        total_capacity,
+                        sold_quantity,
+                        locked_quantity
+                    FROM inventories
+                    WHERE event_id = :event_id
+                    FOR UPDATE
+                """),
+                {"event_id": booking.event_id}
+            )
+
+            locked = result.fetchone()
+
+            if locked is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Inventory does not exist"
+                )
+
+            if locked.locked_quantity < booking.quantity:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Quantity cannot be greater than locked_quantity"
+                )
+
+            # Update inventory
+            result = await connection.execute(
+                text("""
+                    UPDATE inventories
+                    SET
+                        locked_quantity = locked_quantity - :quantity,
+                        sold_quantity = sold_quantity + :quantity
+                    WHERE event_id = :event_id
+                      AND locked_quantity >= :quantity
+                    RETURNING
+                        event_id,
+                        total_capacity,
+                        sold_quantity,
+                        locked_quantity
+                """),
+                {
+                    "quantity": booking.quantity,
+                    "event_id": booking.event_id
+                }
+            )
+
+            updated_inventory = result.fetchone()
+
+            if updated_inventory is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Unable to update inventory"
+                )
+
+            # Update booking
+            result = await connection.execute(
+                text("""
+                    UPDATE bookings
+                    SET status = :status
+                    WHERE id = :booking_id
+                    RETURNING id, event_id, quantity, status, created_at
+                """),
+                {
+                    "status": "CONFIRMED",
+                    "booking_id": booking_id
+                }
+            )
+
+            updated_booking = result.fetchone()
+
+            if updated_booking is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Unable to update booking"
+                )
+
+    # This is OUTSIDE the transaction.
+    # Expiration changes have already committed.
+    if booking_expired:
+        raise HTTPException(
+            status_code=409,
+            detail="Booking has expired; tickets were released"
+        )
+
+    return {
+        "booking": {
+            "id": updated_booking.id,
+            "event_id": updated_booking.event_id,
+            "quantity": updated_booking.quantity,
+            "status": updated_booking.status,
+            "created_at": updated_booking.created_at,
+        },
+        "inventory": {
+            "event_id": updated_inventory.event_id,
+            "total_capacity": updated_inventory.total_capacity,
+            "sold_quantity": updated_inventory.sold_quantity,
+            "locked_quantity": updated_inventory.locked_quantity,
+            "available_quantity": (
+                updated_inventory.total_capacity
+                - updated_inventory.sold_quantity
+                - updated_inventory.locked_quantity
+            ),
+        },
+    }
+
+
+@app.post("/bookings/{booking_id}/fail")
+
+async def fail_booking(booking_id:int):
+
+    async with engine.begin() as connection:
+
+
+        result = await connection.execute(
+
+               text("""
+               
+               SELECT id,event_id ,quantity ,status ,created_at FROM bookings 
+
+               WHERE id = :booking_id
+
+               FOR UPDATE
+               
+               
+               """),{"booking_id":booking_id}
+
+
+        )
+
+
+        booking = result.fetchone()
+
+
+        if booking is None:
+
+                raise HTTPException(
+        status_code=404,
+        detail="Booking not found"
+    )
+
+
+        if booking.status != "PENDING":
+
+            raise HTTPException(
+        status_code=409,
+        detail="Booking   has already been CONFIRMED  or FAILED "
+    )
+
+
+
+
+
+        result = await connection.execute(
+
+        text("""
+        
+                 SELECT id,locked_quantity FROM inventories 
+
+                 WHERE event_id = :event_id
+
+                 FOR UPDATE
+        
+        
+        """),{"event_id": booking.event_id}
+    )
+
+
+        inventory= result.fetchone()
+
+        if inventory is None:
+                    raise HTTPException(
+        status_code=409,
+        detail="Inventory not found "
+    )
+
+
+        if inventory.locked_quantity < booking.quantity:
+
+                    raise HTTPException(
+        status_code=409,
+        detail="locked quantity is less than quantity"
+    )
+
+
+        result=  await connection.execute(
+
+         text("""
+        
+               UPDATE inventories SET locked_quantity = locked_quantity -:quantity
+               
+
+                WHERE event_id = :event_id
+               AND locked_quantity >= :quantity
+               RETURNING id, event_id, total_capacity, sold_quantity, locked_quantity
+        
+        
+        """),{"event_id":booking.event_id,
+               "quantity":booking.quantity
+        
+        
+        }
+    )
+        failed_inventory =result.fetchone()
+
+
+        if failed_inventory is None:
+
+            
+                    raise HTTPException(
+        status_code=409,
+        detail="Unable to update the inventory"
+    )
+
+        available_quantity = (
+           failed_inventory.total_capacity -failed_inventory.sold_quantity
+            -failed_inventory.locked_quantity
+)
+
+
+        
+        result = await connection.execute(
+
+          text("""
+          
+                UPDATE bookings SET status = 'FAILED'
+
+                WHERE id = :booking_id
+
+                RETURNING id, event_id, quantity, status,created_at
+          
+          
+          """),{"booking_id":booking_id}
+
+
+
+    )
+
+
+        failed_booking = result.fetchone()
+
+
+        if failed_booking is None :
+
+                    raise HTTPException(
+        status_code=409,
+        detail="Unable to update the Booking"
+    )
+        
+
+        return {
+       
+         "booking":{
+
+             "id":failed_booking.id,
+             "event_id":failed_booking.event_id,
+             "quantity":failed_booking.quantity,
+             "status":failed_booking.status,
+
+
+         },
+
+
+         "inventory":{
+                    
+                    "id": failed_inventory.id,
+                    "event_id":failed_inventory.event_id,
+                    "total_capacity":failed_inventory.total_capacity,
+                     "locked_quantity":failed_inventory.locked_quantity,
+                     "sold_quantity":failed_inventory.sold_quantity,
+                     "available_quantity":available_quantity
+
+ }
+
+    }
+
+
+async def expire_pending_bookings():
+
+    async with engine.begin() as connection:
+
+
+         
+        # Lock the inventory row
+        
+        result = await connection.execute(
+            text("""
+                SELECT
+                    id,
+                    event_id,
+                    quantity,
+                    status,
+                    created_at
+                FROM bookings
+                WHERE status = 'PENDING'
+                  AND CURRENT_TIMESTAMP >= created_at + INTERVAL '7 minutes'
+                ORDER BY created_at
+                LIMIT 50
+                FOR UPDATE SKIP LOCKED
+            """)
+        )
+
+        expired_bookings = result.fetchall()
+        
+        for booking in expired_bookings:
+
+            result = await connection.execute(
+                text("""
+                    SELECT event_id, total_capacity, sold_quantity, locked_quantity
+                    FROM inventories
+                    WHERE event_id = :event_id
+                    FOR UPDATE
+                """),
+                {"event_id": booking.event_id}
+            )
+
+            inventory = result.fetchone()
+
+            if inventory is None:
+                raise RuntimeError(
+                    f"Inventory not found for event {booking.event_id}"
+                )
+
+            # Release inventory only if enough tickets are locked
+            if inventory.locked_quantity >= booking.quantity:
+
+                result = await connection.execute(
+                    text("""
+                        UPDATE inventories
+                        SET locked_quantity = locked_quantity - :quantity
+                        WHERE event_id = :event_id
+                          AND locked_quantity >= :quantity
+                        RETURNING event_id
+                    """),
+                    {
+                        "quantity": booking.quantity,
+                        "event_id": booking.event_id
+                    }
+                )
+
+                released_inventory = result.fetchone()
+
+                if released_inventory is None:
+                    raise RuntimeError(
+                        f"Unable to release inventory for booking {booking.id}"
+                    )
+
+            else:
+                print(
+                    f"WARNING: Booking {booking.id} has insufficient locked inventory. "
+                    f"Expected {booking.quantity}, found {inventory.locked_quantity}. "
+                    "Marking it expired without releasing inventory."
+                )
+
+            # Mark each booking as expired
+            result = await connection.execute(
+                text("""
+                    UPDATE bookings
+                    SET status = 'EXPIRED'
+                    WHERE id = :booking_id
+                      AND status = 'PENDING'
+                    RETURNING id
+                """),
+                {"booking_id": booking.id}
+            )
+
+            expired_booking = result.fetchone()
+
+            if expired_booking is None:
+                raise RuntimeError(
+                    f"Unable to expire booking {booking.id}"
+                )
+                
+                
+            if expired_booking :
+                
+             print(f"Successfully expired and released {len(expired_bookings)} bookings")
+         
+        
+        
+        
+            
+async def expiration_worker_loop():
+
+    while True:
+
+        try:
+            await expire_pending_bookings()
+
+        except Exception as e:
+            print(f"Expiration worker error: {e}")
+
+        await asyncio.sleep(30)
+
+
+
+
+@app.post("/admin/expire-bookings")
+async def run_expiration_worker():
+
+    await expire_pending_bookings()
+
+    return {
+        "message": "Expiration worker executed"
+    }
+
+
+
+
+
+
+
+
+
+                
+
+  
+
+
+
+        
+
+
+
+
+
+
+
+
+
+
+
+
+  
+
+
 
 
         

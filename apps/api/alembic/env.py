@@ -13,6 +13,9 @@ from app.models.city import City
 
 from app.models.state import State
 
+from app.models.inventory import Inventory
+from app.models.booking import Booking
+
 config = context.config
 
 if config.config_file_name is not None:
